@@ -22,8 +22,16 @@ func (cfg *apiConfig) middlewareMetricsInc(next http.Handler) http.Handler {
 func (cfg *apiConfig) logNumberOfRequests(w http.ResponseWriter, r *http.Request) {
 	logText := fmt.Sprintf("Hits: %d", cfg.fileserverHits.Load())
 	log.Println(logText)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	if _, err := w.Write([]byte(logText)); err != nil {
+	if _, err := w.Write([]byte(fmt.Appendf(nil, `
+		<html>
+		  <body>
+		    <h1>Welcome, Chirpy Admin</h1>
+		    <p>Chirpy has been visited %d times!</p>
+		  </body>
+		</html>
+	`, cfg.fileserverHits.Load()))); err != nil {
 		log.Printf("error writing response: %v", err)
 	}
 }
@@ -41,9 +49,9 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.Handle("/app/", apiCfg.middlewareMetricsInc(http.StripPrefix("/app", http.FileServer(http.Dir(filepathRoot)))))
-	mux.HandleFunc("GET /healthz", handlerReadiness)
-	mux.HandleFunc("GET /metrics", apiCfg.logNumberOfRequests)
-	mux.HandleFunc("POST /reset", apiCfg.resetNumberOfRequests)
+	mux.HandleFunc("GET /api/healthz", handlerReadiness)
+	mux.HandleFunc("GET /admin/metrics", apiCfg.logNumberOfRequests)
+	mux.HandleFunc("POST /admin/reset", apiCfg.resetNumberOfRequests)
 
 	srv := &http.Server{
 		// The host part is left empty. An empty host means "listen on all available network interfaces". The server will accept connections on localhost, on your machine's local network IP, and so on.
