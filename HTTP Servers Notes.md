@@ -211,6 +211,26 @@ The handler does three things, and the order matters:
 2.  It calls `WriteHeader` with the status code. Headers must be set before this call, because they are sent along with it.
     
 3.  It writes the body with `Write`, which takes a `[]byte`.
+
+### How `http.HandlerFunc` Works Under the Hood
+
+In Go, functions are first-class types—meaning you can define a custom type based on a function signature and attach methods to it!
+
+### How You Use It
+
+1.  **Automatically via `mux.HandleFunc`:** When you write `mux.HandleFunc("/healthz", handlerReadiness)`, Go automatically casts your plain function `handlerReadiness` into `http.HandlerFunc(handlerReadiness)` and passes it to `mux.Handle`.
+    
+2.  **Manually via Type Conversion:** Anywhere a function expects an `http.Handler` (like middleware or `mux.Handle`), you can wrap a plain function yourself:
+    
+    Go
+    
+    ```go
+    mux.Handle("/healthz", http.HandlerFunc(handlerReadiness))
+    
+    ```
+    
+
+_(Note: `http.HandlerFunc(...)` is a **type conversion**, not a function call—it simply wraps your function so it satisfies the `http.Handler` interface.)
     
 
 ### Why `http.StripPrefix` is needed
@@ -220,3 +240,140 @@ The fileserver maps the request path directly onto the filesystem. Suppose a req
 `http.StripPrefix("/app", ...)` removes `/app` from the path before the fileserver sees it. The fileserver then sees `/index.html` and serves `./index.html`. The same applies to `/app/assets`, which becomes `/assets`.
 
 The `/app/` pattern has a trailing slash so the mux treats it as a subtree and matches everything beneath it. Moving the fileserver off `/` also stops it from catching every route, which is why `/healthz` can now be reached by its own handler.
+
+# Ch.2 Routing
+## Middleware
+Middleware is a way to wrap a handler with additional functionality. It is a common pattern in web applications that allows us to write DRY code.
+
+```go
+func middlewareLog(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.Printf("%s %s", r.Method, r.URL.Path)
+		next.ServeHTTP(w, r)
+	})
+}
+```
+Then, any handler that needs logging can be wrapped by this middleware function:
+
+```go
+mux.Handle("/app/", middlewareLog(handler))
+```
+## Statefule Handlers
+
+**Why stateful handlers**
+
+-   Handlers often need shared in-memory data, such as a request counter, a database connection, or API credentials.
+    
+-   The pattern is to put that data in a struct and attach your handlers to it as methods.
+    
+
+**The `apiConfig` struct**
+
+-   It holds the shared state. Here that is `fileserverHits`.
+    
+-   Its type is `atomic.Int32`, so many goroutines can read and write it safely. Each HTTP request runs in its own goroutine, so a plain `int` would cause race conditions.
+    
+-   Use `.Add(1)` to increment, `.Load()` to read, and `.Store(0)` to reset.
+    
+
+**Middleware on a method**
+
+-   `middlewareMetricsInc` takes a `http.Handler` and returns a new `http.Handler`.
+    
+-   Inside, it increments the counter and then calls `next.ServeHTTP(w, r)`.
+    
+-   It needs a pointer receiver (`*apiConfig`) so every request updates the same counter instead of a copy.
+    
+
+**Wrapping handlers**
+
+-   You wrap the file server with the middleware at registration, for example `mux.Handle("/app/", apiCfg.middlewareMetricsInc(handler))`.
+    
+-   Only the wrapped route is counted. `/metrics` and `/reset` aren't wrapped, so they don't change the count.
+    
+
+**Metrics and reset handlers**
+
+-   Both are methods on `*apiConfig`, which is how they reach the shared counter.
+    
+-   `/metrics` writes plain text in the `Hits: x` format. It's good practice to set the `Content-Type` header and a status code.
+    
+-   `/reset` sets the counter back to 0 and returns `200 OK`.
+    
+
+**Notes to remember**
+
+-   Share one `apiConfig` instance, created once in `main`, across all handlers.
+    
+-   The state lives in memory, so it resets when the server restarts.
+    
+-   Use a pointer receiver whenever a method mutates the struct's state.
+
+**Refer to this commit for the code changes made for this lesson: [# b918145](http://github.com/ahmadawji/bootdev-chirpy/commit/b9181458623c8f66e85fee24a161e905326d8e2a)**
+
+## L3: Routing
+
+-   **Method-Based Routing in Go 1.22+**: The standard library `http.ServeMux` supports matching routes by HTTP method directly in the pattern string using the format `"[METHOD ]/[PATH]"`.
+    
+-   **Restricting Methods**: Prefixing a route with a method (such as `"GET /healthz"` or `"POST /reset"`) ensures the handler only executes for that specific HTTP verb.
+    
+-   **Automatic 405 Responses**: If a client sends a request to a defined path using an unsupported method (e.g., sending a `POST` request to `"GET /healthz"`), `http.ServeMux` automatically responds with an HTTP status code `405 Method Not Allowed`.
+
+# Ch3: Architecture
+## L1: Monoliths and Decoupling
+ **Summary: Monoliths and Decoupling**
+-   **Monolith**: An application architecture where both front-end presentation logic and back-end data/business logic are withing the same single codebase and server.
+    
+-   **Decoupled Architecture**: Front-end and back-end logic live in separate codebases and can be hosted independently (such as static files on one domain and API services on another).
+    
+-   **Subpaths & Namespaces**: Even within a monolith, you can keep logic cleanly organized by namespacing endpoints. For example, serving client-facing assets under `/app` and raw data endpoints under `/api`.
+    
+-   **Key Trade-offs**: Decoupling allows different clients (web, mobile, third-party apps) to reuse the same API, while tightly coupled monoliths can be simpler to deploy and sometimes offer faster server-side rendering performance.
+
+# Ch4: JSON
+## Chirpy Lesson Notes: JSON & `/api/validate_chirp`
+
+### 1. Separate Handlers from Response Helpers
+Keep each function focused on **one job**:
+* **Handler (`handlerValidateChirp`)** — decodes `r.Body`, runs validation (`len(body) > 140`), and decides *what* to send back.
+* **`respondWithJSON(w, code, payload)`** — generic helper that marshals *any* `payload` to JSON, sets the header, and writes the status + bytes.
+* **`respondWithError(w, code, msg)`** — wraps `msg` in `{"error": msg}` and delegates to `respondWithJSON`.
+
+> **Rule of thumb:** Helpers shouldn't know about chirps or length limits.
+
+### 2. Reading JSON In vs. Sending JSON Out
+* **In (Request -> Go struct):** `json.NewDecoder(r.Body).Decode(&params)`
+  * `NewDecoder` needs an `io.Reader` (like `r.Body`), not `interface{}`.
+* **Out (Go struct -> Response):** `data, err := json.Marshal(payload)`
+  * `w.Write` only accepts `[]byte`—always marshal a Go struct, never JS-style `{valid: true}`.
+
+### 3. Struct Rules for `encoding/json`
+* Fields **must be capitalized (exported)** so `encoding/json` can read/write them.
+* Use struct tags to control JSON key names, and match the field type to the value:
+  ```go
+  type errorResponse struct {
+      Error string `json:"error"` // string, not bool
+  }
+  ```
+
+## 4. Always `return` After Writing an Error
+Sending an error response doesn't stop the handler from running:
+```go
+if len(params.Body) > 140 {
+    respondWithError(w, http.StatusBadRequest, "Chirp is too long")
+    return // without this, Go tries to write a second response!
+}
+```
+
+### 5. HTTP Response Order Matters
+Always write in this exact order:
+1. `w.Header().Set("Content-Type", "application/json")`
+2. `w.WriteHeader(code)`
+3. `w.Write(data)`
+
+### 6. Quick Test Command
+```bash
+curl -i -X POST http://localhost:8080/api/validate_chirp \
+  -H "Content-Type: application/json" \
+  -d '{"body": "Hello Chirpy"}'
+```
