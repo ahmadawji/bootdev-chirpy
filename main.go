@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
+	"strings"
 	"sync/atomic"
 )
 
@@ -68,12 +70,23 @@ func respondWithJSON(w http.ResponseWriter, code int, payload interface{}) {
 	}
 }
 
+func cleanMessage(msg string) string {
+	checkWords := []string{"kerfuffle", "sharbert", "fornax"}
+	msgSlice := strings.Split(msg, " ")
+	for i, s := range msgSlice {
+		if slices.Contains(checkWords, strings.ToLower(s)) {
+			msgSlice[i] = "****"
+		}
+	}
+	return strings.Join(msgSlice, " ")
+}
+
 func handlerValidateChirp(w http.ResponseWriter, r *http.Request) {
 	type parameters struct {
 		Body string `json:"body"`
 	}
 	type returnVals struct {
-		Valid bool `json:"valid"`
+		CleanedBody string `json:"cleaned_body"`
 	}
 
 	decoder := json.NewDecoder(r.Body)
@@ -91,8 +104,10 @@ func handlerValidateChirp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	cleanedMessage := cleanMessage(params.Body)
+
 	respondWithJSON(w, http.StatusOK, returnVals{
-		Valid: true,
+		CleanedBody: cleanedMessage,
 	})
 }
 
