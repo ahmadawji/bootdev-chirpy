@@ -8,6 +8,8 @@
     
 4.  **Created and Ran `main.go`:** Added `main.go` with `package main` and a `main()` function printing `"Hello, World!"`, then built and ran the program.
 
+5. **Build and run the program:** `go build -o out && ./out`
+
 ## L4: Server
 **Building a Basic Web Server in Go**
 
@@ -63,6 +65,8 @@ curl -i http://localhost:3000/anything
 <date> <time> listen tcp :3000: bind: address already in use
 exit status 1
 ```
+
+
 ## L5: Fileservers
 
 A **fileserver** is a simple web server that delivers static files, such as HTML, CSS, JavaScript, and images, from the host machine. The Go standard library provides everything needed to build one:
@@ -340,6 +344,62 @@ Keep each function focused on **one job**:
 * **`respondWithError(w, code, msg)`** — wraps `msg` in `{"error": msg}` and delegates to `respondWithJSON`.
 
 > **Rule of thumb:** Helpers shouldn't know about chirps or length limits.
+```go
+func respondWithError(w http.ResponseWriter, code int, msg string) {
+	if code > 499 {
+		log.Printf("Responding with 5XX error: %s", msg)
+	}
+	type errorResponse struct {
+		Error string `json:"error"`
+	}
+	respondWithJSON(w, code, errorResponse{
+		Error: msg,
+	})
+}
+
+func respondWithJSON(w http.ResponseWriter, code int, payload interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	data, err := json.Marshal(payload)
+	if err != nil {
+		log.Printf("Error marshalling JSON: %s", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(code)
+	if _, err := w.Write(data); err != nil {
+		log.Printf("error writing response: %v", err)
+	}
+}
+
+func handlerValidateChirp(w http.ResponseWriter, r *http.Request) {
+	type parameters struct {
+		Body string `json:"body"`
+	}
+	type returnVals struct {
+		Valid bool `json:"valid"`
+	}
+
+	decoder := json.NewDecoder(r.Body)
+	params := parameters{}
+	err := decoder.Decode(&params)
+	if err != nil {
+		log.Printf("Error decoding parameters: %s", err)
+		respondWithError(w, http.StatusInternalServerError, "Something went wrong")
+		return
+	}
+
+	const maxChirpLength = 140
+	if len(params.Body) > maxChirpLength {
+		respondWithError(w, http.StatusBadRequest, "Chirp is too long")
+		return
+	}
+
+	respondWithJSON(w, http.StatusOK, returnVals{
+		Valid: true,
+	})
+}
+
+```
 
 ### 2. Reading JSON In vs. Sending JSON Out
 * **In (Request -> Go struct):** `json.NewDecoder(r.Body).Decode(&params)`
@@ -376,4 +436,343 @@ Always write in this exact order:
 curl -i -X POST http://localhost:8080/api/validate_chirp \
   -H "Content-Type: application/json" \
   -d '{"body": "Hello Chirpy"}'
+```
+## L4: Profane
+-   **Goal:** Update the `/api/validate_chirp` endpoint to filter out specific profane words (`kerfuffle`, `sharbert`, `fornax`) by replacing them with `****`.
+    
+-   **Matching Rules:** Replacement must be case-insensitive (e.g., `Fornax` is replaced), but words attached to punctuation (e.g., `Sharbert!`) should be left alone.
+    
+-   **Response Format:** Instead of returning a `valid` boolean, the endpoint now always returns a JSON object with a `cleaned_body` field containing the processed text (assuming the 140-character length check passes).
+    
+-   **Key Go Tools:** `strings.Split`, `strings.ToLower`, and `strings.Join` are used to break the message into words, normalize casing for comparison, and reassemble the cleaned string.
+```go
+func cleanMessage(msg string) string {
+	checkWords := []string{"kerfuffle", "sharbert", "fornax"}
+	msgSlice := strings.Split(msg, " ")
+	for i, s := range msgSlice {
+		if slices.Contains(checkWords, strings.ToLower(s)) {
+			msgSlice[i] = "****"
+		}
+	}
+	return strings.Join(msgSlice, " ")
+}
+
+func handlerValidateChirp(w http.ResponseWriter, r *http.Request) {
+	type parameters struct {
+		Body string `json:"body"`
+	}
+	type returnVals struct {
+		Valid bool `json:"valid"`
+		CleanedBody string `json:"cleaned_body"`
+	}
+	...
+
+	cleanedMessage := cleanMessage(params.Body)
+
+	respondWithJSON(w, http.StatusOK, returnVals{
+		Valid: true,
+		CleanedBody: cleanedMessage,
+	})
+}
+```
+
+# Ch5: Storage
+## L1: Storage
+### Summary
+
+-   **Memory vs. Disk:** Data stored in memory (variables) is fast but temporary—it is lost when a server restarts. Persistent data must be written to disk.
+    
+-   **Raw Files vs. Databases:** Saving raw files (like `.json`) directly to disk runs into concurrency, scalability, and complexity issues. A SQL database like **PostgreSQL** manages disk storage, concurrency, and querying safely and efficiently.
+    
+
+### Commands & Snippets
+
+**1. Install PostgreSQL (v15+) and verify:**
+    
+-   **Linux / WSL:**
+    
+    ```sh
+    sudo apt update
+    sudo apt install postgresql postgresql-contrib
+    ```
+    
+-   **Check version:**
+    
+    ```sh
+    psql --version
+    ```
+    
+
+**2. Set system user password (Linux only) & start the server:**
+
+-   **Linux password:**
+    
+    ```sh
+    sudo passwd postgres
+    ```
+    
+-   **Start service:**
+    
+    ```sh    
+    # Linux
+    sudo service postgresql start
+    ```
+    
+
+**3. Connect to `psql`:**
+
+```sh
+# Linux
+sudo -u postgres psql
+```
+
+**4. Create the database, set the DB password (Linux), and test:**
+
+```sql
+CREATE DATABASE chirpy;
+\c chirpy
+ALTER USER postgres WITH PASSWORD 'postgres';
+SELECT version();
+```
+
+**5. Exit `psql`:**
+
+```text
+\q
+```
+## L2: Goose Migrations
+
+### What Are Migrations?
+
+Database migrations are versioned changes to your database schema (like creating tables or adding columns).
+
+-   **Up migrations** apply changes to move your database forward.
+    
+-   **Down migrations** revert those changes to roll back to a previous state.
+    
+
+**Goose** is a CLI tool written in Go that manages these migrations using raw SQL files.
+
+----------
+
+### 2. Installing Goose
+
+You can install Goose using `go install` and verify it's working:
+
+```sh
+go install github.com/pressly/goose/v3/cmd/goose@latest
+goose -version
+```
+
+----------
+
+### 3. Writing a Migration File
+
+Migrations live in `sql/schema/` and follow a `number_name.sql` naming convention (e.g., `001_users.sql`). They require `-- +goose Up` and `-- +goose Down` comments to tell Goose which SQL to run in each direction.
+
+```sql
+-- +goose Up
+CREATE TABLE users (
+    id UUID PRIMARY KEY,
+    created_at TIMESTAMP NOT NULL,
+    updated_at TIMESTAMP NOT NULL,
+    email TEXT NOT NULL UNIQUE
+);
+
+-- +goose Down
+DROP TABLE users;
+```
+
+----------
+
+### 4. Running Migrations
+
+To run migrations against your PostgreSQL database, you need a **connection string** in the format:  
+`postgres://username:password@host:port/database`
+
+From inside the `sql/schema` directory, you can apply or revert migrations:
+
+```sh
+# Run the up migration
+goose postgres "postgres://postgres:postgres@localhost:5432/chirpy" up
+
+# Revert the migration
+goose postgres "postgres://postgres:postgres@localhost:5432/chirpy" down
+```
+
+You can verify that your `users` table was created by connecting with `psql` and listing the tables:
+
+```sh
+psql "postgres://postgres:postgres@localhost:5432/chirpy"
+\dt
+```
+## L3: SQLC and Database Integration in Go
+
+### Summary
+
+sqlc is a command-line tool that reads your schema and your SQL queries and generates type-safe Go code to run them. You still write raw SQL, but you call regular Go methods with typed arguments and get typed structs back. It isn't an ORM: there's no query builder, and it does nothing at runtime.
+
+-   The schema directory can be the same one goose uses. sqlc ignores the `-- +goose Down` sections.
+    
+-   Each query starts with a comment like `-- name: GetBook :one`. The name becomes the Go method name, and the annotation sets the return shape.
+    
+-   `$1`, `$2`, and so on are query parameters. They become method arguments.
+    
+-   Every generated method takes a `context.Context` first.
+    
+-   Run `sqlc generate` from the project root after changing any query or migration.
+    
+
+| Annotation | Generated method returns |
+| --- | --- |
+| `:one` | one struct and an error |
+| `:many` | a slice of structs and an error |
+| `:exec` | only an error |
+| `:execrows` | affected row count (`int64`) and an error |
+
+The generated code uses `database/sql`, which needs a driver for your database. The Postgres driver `github.com/lib/pq` is imported with a blank identifier (`_`) because you only need its side effect of registering itself as `"postgres"`.
+
+### Key Gotchas & Best Practices
+
+- **What `sqlc generate` produces (DO NOT EDIT):**
+  - `internal/database/models.go` — Go structs matching your tables.
+  - `internal/database/db.go` — `DBTX` interface, `Queries` struct, `New(db)`, and `WithTx(tx)` (for running multiple queries in a transaction).
+  - `internal/database/<file>.sql.go` — the generated query methods.
+  - Never hand-edit generated files; the next `sqlc generate` overwrites them. Placing them in `internal/` also uses Go's built-in rule that prevents external modules from importing them.
+- **Multiple parameters become a `*Params` struct:** A query with 1 parameter (`$1`) takes that value directly (e.g., `email string`). A query with **2 or more** parameters (`$1`, `$2`, ...) generates a `<QueryName>Params` struct and takes that struct as its second argument.
+- **Nullable columns vs. `NOT NULL`:** Columns without `NOT NULL` generate wrapper types like `sql.NullString`, `sql.NullTime`, or `uuid.NullUUID` instead of plain Go types. Add `NOT NULL` in schemas wherever appropriate to keep Go code clean.
+- **Empty results (`:one` vs. `:many`):** A `:one` query with no matching row returns `sql.ErrNoRows` (useful for mapping to HTTP `404`), while `:many` returns an empty slice and a `nil` error.
+- **Pass `r.Context()` in HTTP handlers:** Use `context.Background()` in `main()` or scripts, but pass `r.Context()` inside HTTP handlers so the DB query automatically cancels if the client disconnects or times out.
+- **`sql.Open()` doesn't connect immediately:** It only validates the connection string and sets up a thread-safe connection pool (`*sql.DB`). A bad `DB_URL` or stopped Postgres server won't fail until the first query unless you call `db.Ping()` at startup.
+- **Wiring into your server:** Load `DB_URL` from `.env` using `godotenv.Load()` (keep `.env` in `.gitignore`), wrap `db` with `database.New(db)`, and store `*database.Queries` on your `apiConfig` struct so handlers access the DB without global variables.
+- **New dependencies after generation:** Columns like `UUID` cause sqlc to import `github.com/google/uuid`, so run `go mod tidy` (or `go get github.com/google/uuid`) after generating code.
+
+### Workflow: Updating Queries vs. Updating Schema
+
+#### 1. Updating a query file (e.g., `sql/queries/users.sql`)
+Query files can be edited freely in place because they don't change the database state:
+1. Edit or add queries in `sql/queries/users.sql`.
+2. Run `sqlc generate` from the **project root** (where `sqlc.yaml` lives).
+3. Run `go mod tidy` if the generated code pulled in a new package (e.g., `github.com/google/uuid`).
+4. Update any Go handlers/callers if a method name, parameter list (`*Params` struct), or return type changed, then build/test.
+
+> No `goose` command is needed for query-only changes.
+
+#### 2. Updating a schema / migration file (e.g., `sql/schema/001_users.sql`)
+`goose` tracks applied migrations by version number in its `goose_db_version` table. If you edit an already-applied file like `001_users.sql`, **`goose up` will skip it**, leaving your live database out of sync with the code `sqlc` generates.
+
+**Recommended approach (always use once a migration is applied/committed/shared):**
+1. Leave `001_users.sql` untouched and create a **new numbered migration** (e.g., `sql/schema/002_add_user_fields.sql`) using `ALTER TABLE` in `-- +goose Up` and the reverse operation in `-- +goose Down`.
+2. Apply the migration to Postgres from `sql/schema/`:
+   ```bash
+   goose postgres "$DB_URL" up
+   ```
+3. Update any affected queries in `sql/queries/` (e.g., `sql/queries/users.sql`).
+4. Run `sqlc generate` from the **project root** so `models.go` and `*.sql.go` match the new schema.
+5. Update Go code referencing the changed structs/methods and run `go mod tidy` if needed.
+
+**Local-only exception (only if you intentionally want to rewrite an unshared `001_users.sql`):**
+1. **Roll back first** (before editing `001_users.sql` so `-- +goose Down` still matches the existing table):
+   ```bash
+   goose postgres "$DB_URL" down
+   ```
+   *(Warning: this drops the table and deletes all local data in it.)*
+2. Edit `sql/schema/001_users.sql`.
+3. Re-apply the migration:
+   ```bash
+   goose postgres "$DB_URL" up
+   ```
+4. Update `sql/queries/users.sql` if needed, then run `sqlc generate` from the **project root**.
+5. Update any affected Go code and verify with `go build` / `go test`.
+
+> **Rule of thumb:** Whenever the schema changes, you must update **both** the database (`goose`) and the generated Go code (`sqlc generate`) so they never drift out of sync.
+
+## Docs
+
+-   [sqlc documentation](https://docs.sqlc.dev/en/latest/)
+    
+-   [Getting started with PostgreSQL](https://docs.sqlc.dev/en/latest/tutorials/getting-started-postgresql.html)
+    
+-   [Query annotations](https://docs.sqlc.dev/en/latest/reference/query-annotations.html)
+    
+
+## Examples
+
+**Config (`sqlc.yaml`):**
+
+```yaml
+version: "2"
+sql:
+  - schema: "sql/schema"
+    queries: "sql/queries"
+    engine: "postgresql"
+    gen:
+      go:
+        out: "internal/database"
+```
+
+**Queries (`sql/queries/users.sql` & `sql/queries/books.sql`):**
+
+```sql
+-- name: CreateUser :one
+INSERT INTO users (id, created_at, updated_at, email)
+VALUES (
+    gen_random_uuid(),
+    NOW(),
+    NOW(),
+    $1
+)
+RETURNING *;
+
+-- name: GetBook :one
+SELECT * FROM books
+WHERE id = $1;
+
+-- name: ListBooksByTitle :many
+SELECT * FROM books
+WHERE title ILIKE $1
+ORDER BY created_at;
+
+-- name: DeleteBook :exec
+DELETE FROM books
+WHERE id = $1;
+```
+
+*(Note: `RETURNING *` with `:one` lets Postgres generate `id` and timestamps and return the full row in a single round trip. sqlc expands `*` into an explicit column list in the generated Go code.)*
+
+**Generated method signatures, for a `books` table with a `UUID` id:**
+
+```go
+func (q *Queries) GetBook(ctx context.Context, id uuid.UUID) (Book, error)
+func (q *Queries) ListBooksByTitle(ctx context.Context, title string) ([]Book, error)
+func (q *Queries) DeleteBook(ctx context.Context, id uuid.UUID) error
+```
+
+**Opening a connection and calling a query:**
+
+```go
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"log"
+	"os"
+
+	"example.com/bookshop/internal/database"
+	_ "github.com/lib/pq"
+)
+
+func main() {
+	db, err := sql.Open("postgres", os.Getenv("DB_URL"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	queries := database.New(db)
+
+	books, err := queries.ListBooksByTitle(context.Background(), "%dune%")
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(len(books))
+}
 ```
