@@ -776,3 +776,31 @@ func main() {
 	fmt.Println(len(books))
 }
 ```
+
+## L5: Context
+
+### Summary
+
+- **Purpose:** Go's `context` package carries request-scoped signals—mainly **cancellation** and **timeouts**—down your call stack.
+- **`r.Context()` in HTTP handlers:** Tied to the incoming request's lifecycle. If the client disconnects, times out, or the server shuts down, `r.Context()` is canceled automatically.
+- **Database calls:** Pass `r.Context()` as the first argument to `sqlc` queries so Postgres cancels abandoned work instead of wasting connections and CPU.
+- **`context.Background()`:** Use as the root context when there is no incoming request (e.g., `main()` startup or background jobs).
+- **Best practice:** Always pass `ctx` explicitly as the first parameter—never store a `context.Context` in a struct.
+
+### Example
+
+```go
+// Inside an HTTP handler:
+user, err := cfg.dbQueries.CreateUser(r.Context(), params.Email)
+```
+
+## L6: Create User
+
+### Summary
+
+- **Handler methods on `apiConfig`:** Attach DB-backed handlers as methods on `*apiConfig` (`func (cfg *apiConfig) handler(w, r)`) so they satisfy `http.HandlerFunc` without global variables.
+- **Map DB models to API structs:** Convert `database.User` into a custom response struct with explicit `json:"..."` tags (no space after `json:`) to control JSON keys and avoid leaking sensitive DB fields later.
+- **`201 Created` for new resources:** Return `http.StatusCreated` (`201`) when `POST /api/users` creates a record.
+- **Guard destructive routes with `PLATFORM`:** Read `PLATFORM=dev` from `.env` into `apiConfig`, and return `403 Forbidden` on `POST /admin/reset` if `cfg.platform != "dev"`.
+- **Always `return` after errors:** Return immediately after writing any error status (`403`, `400`, `500`) so the handler doesn't fall through into DB writes or double-write responses.
+- **Query-only changes:** Adding a new query like `DeleteAllUsers` (`:exec` / `:execrows`) only requires `sqlc generate`—no Goose migration needed.

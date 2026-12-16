@@ -10,6 +10,9 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/ahmadawji/bootdev-chirpy/internal/database"
 	"github.com/joho/godotenv"
@@ -20,6 +23,7 @@ type apiConfig struct {
 	// The atomic.Int32 type is a really cool standard-library type that allows us to safely increment and read an integer value across multiple goroutines (HTTP requests).
 	fileserverHits atomic.Int32
 	dbQueries      *database.Queries
+	platform       string
 }
 
 func (cfg *apiConfig) middlewareMetricsInc(next http.Handler) http.Handler {
@@ -118,9 +122,63 @@ func handlerValidateChirp(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (cfg *apiConfig) handlerCreateUserInDB(w http.ResponseWriter, r *http.Request) {
+	type parameters struct {
+		Email string `json:"email"`
+	}
+
+	type returnVals struct {
+		ID        uuid.UUID `json:"id"`
+		CreatedAt time.Time `json:"created_at"`
+		UpdatedAt time.Time `json:"updated_at"`
+		Email     string    `json:"email"`
+	}
+
+	decoder := json.NewDecoder(r.Body)
+	params := parameters{}
+	err := decoder.Decode(&params)
+	if err != nil {
+		log.Printf("Error decoding parameters: %s", err)
+		respondWithError(w, http.StatusInternalServerError, "Something went wrong")
+		return
+	}
+	user, err := cfg.dbQueries.CreateUser(r.Context(), params.Email)
+	if err != nil {
+		log.Print(err)
+		respondWithError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	respondWithJSON(w, http.StatusCreated, returnVals{
+		ID:        uuid.UUID(user.ID),
+		CreatedAt: user.CreatedAt,
+		UpdatedAt: user.UpdatedAt,
+		Email:     user.Email,
+	})
+
+}
+
+func (cfg *apiConfig) handlerDeleteAllUsersInDB(w http.ResponseWriter, r *http.Request) {
+
+	if cfg.platform != "dev" {
+		log.Print("Forbidden!")
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+
+	_, err := cfg.dbQueries.DeleteAllUsers(r.Context())
+	if err != nil {
+		log.Print(err)
+		respondWithError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+
+}
+
 func main() {
 	godotenv.Load()
 	dbURL := os.Getenv("DB_URL")
+	platform := os.Getenv("PLATFORM")
 	if dbURL == "" {
 		log.Fatal("DB_URL must be set")
 	}
@@ -132,14 +190,16 @@ func main() {
 
 	const filepathRoot = "."
 	const port = "8080"
-	apiCfg := &apiConfig{dbQueries: dbQueries}
+	apiCfg := &apiConfig{dbQueries: dbQueries, platform: platform}
 
 	mux := http.NewServeMux()
 	mux.Handle("/app/", apiCfg.middlewareMetricsInc(http.StripPrefix("/app", http.FileServer(http.Dir(filepathRoot)))))
 	mux.HandleFunc("GET /api/healthz", handlerReadiness)
 	mux.HandleFunc("GET /admin/metrics", apiCfg.logNumberOfRequests)
-	mux.HandleFunc("POST /admin/reset", apiCfg.resetNumberOfRequests)
+	//mux.HandleFunc("POST /admin/reset", apiCfg.resetNumberOfRequests)
 	mux.HandleFunc("POST /api/validate_chirp", handlerValidateChirp)
+	mux.HandleFunc("POST /api/users", apiCfg.handlerCreateUserInDB)
+	mux.HandleFunc("POST /admin/reset", apiCfg.handlerDeleteAllUsersInDB)
 
 	srv := &http.Server{
 		// The host part is left empty. An empty host means "listen on all available network interfaces". The server will accept connections on localhost, on your machine's local network IP, and so on.
@@ -149,6 +209,7 @@ func main() {
 
 	log.Printf("Serving files from %s on port: %s\n", filepathRoot, port)
 	log.Fatal(srv.ListenAndServe())
+
 }
 
 func handlerReadiness(w http.ResponseWriter, r *http.Request) {
