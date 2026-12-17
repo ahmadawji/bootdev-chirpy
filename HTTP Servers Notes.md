@@ -804,3 +804,22 @@ user, err := cfg.dbQueries.CreateUser(r.Context(), params.Email)
 - **Guard destructive routes with `PLATFORM`:** Read `PLATFORM=dev` from `.env` into `apiConfig`, and return `403 Forbidden` on `POST /admin/reset` if `cfg.platform != "dev"`.
 - **Always `return` after errors:** Return immediately after writing any error status (`403`, `400`, `500`) so the handler doesn't fall through into DB writes or double-write responses.
 - **Query-only changes:** Adding a new query like `DeleteAllUsers` (`:exec` / `:execrows`) only requires `sqlc generate`—no Goose migration needed.
+
+## L7: Create Chirp
+
+### Summary
+
+- **Foreign key + `ON DELETE CASCADE` (`sql/schema/002_chirps.sql`):** `user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE` ties each chirp to a user and automatically deletes a user's chirps when that user is deleted (including via `POST /admin/reset`), preventing orphaned rows and FK errors.
+- **Audit timestamps:** Include `created_at` and `updated_at` (`TIMESTAMP NOT NULL`) on every resource table for an audit trail and easier debugging.
+- **Validate before persisting (`handlerCreateChirpInDB`):** Replaced `POST /api/validate_chirp` with `POST /api/chirps`, enforcing the 140-char limit and running `cleanMessage(params.Body)` *before* inserting into Postgres.
+- **Multi-param `sqlc` struct (`sql/queries/chirps.sql`):** Because `CreateChirp` takes two parameters (`$1` body, `$2` user_id), `sqlc` generates `database.CreateChirpParams{Body, UserID}` instead of separate arguments.
+- **Temporary security gap:** Accepting `user_id` directly from the JSON request body allows posting as any user; this will be replaced once authentication is implemented.
+
+### Example
+
+```go
+chirp, err := cfg.dbQueries.CreateChirp(r.Context(), database.CreateChirpParams{
+	Body:   cleanMessage(params.Body),
+	UserID: params.UserId,
+})
+```

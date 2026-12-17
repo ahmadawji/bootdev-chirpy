@@ -92,16 +92,21 @@ func cleanMessage(msg string) string {
 	return strings.Join(msgSlice, " ")
 }
 
-func handlerValidateChirp(w http.ResponseWriter, r *http.Request) {
-	type parameters struct {
-		Body string `json:"body"`
+func (cfg *apiConfig) handlerCreateChirpInDB(w http.ResponseWriter, r *http.Request) {
+	type chirpParams struct {
+		Body   string    `json:"body"`
+		UserId uuid.UUID `json:"user_id"`
 	}
 	type returnVals struct {
-		CleanedBody string `json:"cleaned_body"`
+		ID        uuid.UUID `json:"id"`
+		CreatedAt time.Time `json:"created_at"`
+		UpdatedAt time.Time `json:"updated_at"`
+		Body      string    `json:"body"`
+		UserID    uuid.UUID `json:"user_id"`
 	}
 
 	decoder := json.NewDecoder(r.Body)
-	params := parameters{}
+	params := chirpParams{}
 	err := decoder.Decode(&params)
 	if err != nil {
 		log.Printf("Error decoding parameters: %s", err)
@@ -115,10 +120,20 @@ func handlerValidateChirp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cleanedMessage := cleanMessage(params.Body)
+	chirpBody, userId := cleanMessage(params.Body), params.UserId
 
-	respondWithJSON(w, http.StatusOK, returnVals{
-		CleanedBody: cleanedMessage,
+	chirp, err := cfg.dbQueries.CreateChirp(r.Context(), database.CreateChirpParams{Body: chirpBody, UserID: userId})
+	if err != nil {
+		log.Print(err)
+		respondWithError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	respondWithJSON(w, http.StatusCreated, returnVals{
+		ID:        uuid.UUID(chirp.ID),
+		CreatedAt: chirp.CreatedAt,
+		UpdatedAt: chirp.UpdatedAt,
+		Body:      chirp.Body,
+		UserID:    chirp.UserID,
 	})
 }
 
@@ -197,7 +212,7 @@ func main() {
 	mux.HandleFunc("GET /api/healthz", handlerReadiness)
 	mux.HandleFunc("GET /admin/metrics", apiCfg.logNumberOfRequests)
 	//mux.HandleFunc("POST /admin/reset", apiCfg.resetNumberOfRequests)
-	mux.HandleFunc("POST /api/validate_chirp", handlerValidateChirp)
+	mux.HandleFunc("POST /api/chirps", apiCfg.handlerCreateChirpInDB)
 	mux.HandleFunc("POST /api/users", apiCfg.handlerCreateUserInDB)
 	mux.HandleFunc("POST /admin/reset", apiCfg.handlerDeleteAllUsersInDB)
 
